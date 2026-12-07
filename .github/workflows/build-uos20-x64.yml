@@ -1,0 +1,77 @@
+name: Build UOS 20 x86_64
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional artifact tag label (for example v5.2.1)'
+        required: false
+        type: string
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  build-uos20-x64:
+    runs-on: ubuntu-22.04
+    # Debian 10 ships glibc 2.28, matching the UOS 20 x86_64 baseline.
+    container:
+      image: debian:10
+    steps:
+      - name: Configure archived Debian 10 repositories and install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sed -i 's|deb.debian.org/debian|archive.debian.org/debian|g; s|security.debian.org/debian-security|archive.debian.org/debian-security|g' /etc/apt/sources.list
+          printf 'Acquire::Check-Valid-Until "false";\n' > /etc/apt/apt.conf.d/99archive
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git xz-utils build-essential pkg-config \
+            libgtk-3-dev libwebkit2gtk-4.0-dev libappindicator3-dev \
+            libgl1-mesa-dri libegl1-mesa xvfb xauth \
+            file binutils dpkg-dev python3
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Node.js 20 (glibc 2.28 compatible)
+        run: |
+          curl -fsSL https://nodejs.org/dist/v20.19.0/node-v20.19.0-linux-x64.tar.xz -o /tmp/node.tar.xz
+          tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1
+          node --version
+          npm --version
+
+      - name: Install Rust stable toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          "$HOME/.cargo/bin/rustc" --version
+          "$HOME/.cargo/bin/cargo" --version
+
+      - name: Build frontend and Linux GTK application
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          npm ci
+          npm run build:linux
+          cargo test --manifest-path src-kylin/Cargo.toml
+          cargo build --release --manifest-path src-kylin/Cargo.toml
+
+      - name: Verify ABI and package UOS 20 x86_64
+        env:
+          INPUT_TAG: ${{ inputs.release_tag }}
+        run: |
+          TAG="$INPUT_TAG"
+          if [ -z "$TAG" ]; then
+            if [[ "$GITHUB_REF_NAME" == v* ]]; then TAG="$GITHUB_REF_NAME"; else TAG="v$(node -p "require('./package.json').version")"; fi
+          fi
+          bash scripts/build-uos20-x64.sh "$TAG"
+
+      - name: Upload UOS 20 x86_64 package
+        uses: actions/upload-artifact@v4
+        with:
+          name: kurocat-uos20-x86_64
+          path: KuroCat-*-uos20-x86_64.deb
+          if-no-files-found: error
